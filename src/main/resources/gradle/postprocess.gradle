@@ -1,0 +1,275 @@
+import groovy.json.JsonOutput
+import groovy.json.JsonSlurper
+
+// This script is copied into a workspace by the Recipe Protector Java plugin.
+// It only rewrites generated resources under build/, never the workspace source.
+def rpConfigFile = file('.recipe_protector/config.json')
+if (!rpConfigFile.isFile()) {
+    return
+}
+
+def rpConfig
+try {
+    rpConfig = new JsonSlurper().parseText(rpConfigFile.getText('UTF-8'))
+} catch (Exception exception) {
+    logger.warn("[Recipe Protector] Ignoring invalid config: ${exception.message}")
+    return
+}
+
+if (!(rpConfig instanceof Map)) {
+    logger.warn('[Recipe Protector] Ignoring invalid config: root value is not an object.')
+    return
+}
+
+def rpModId = rpConfig.modid == null ? null : rpConfig.modid.toString().trim()
+def rpFlavor = rpConfig.flavor == null ? null : rpConfig.flavor.toString().trim().toUpperCase(Locale.ROOT)
+def rpMinecraftVersion = rpConfig.minecraftVersion == null ? null : rpConfig.minecraftVersion.toString().trim()
+
+if (rpModId == null || !(rpModId ==~ /[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*/)) {
+    logger.warn('[Recipe Protector] Ignoring config with an invalid mod id.')
+    return
+}
+if (!(rpFlavor in ['FORGE', 'NEOFORGE', 'FABRIC'])) {
+    logger.lifecycle("[Recipe Protector] No recipe post-processing for generator flavor ${rpFlavor}.")
+    return
+}
+if (rpMinecraftVersion == null || !(rpMinecraftVersion ==~ /^\d+\.\d+(?:\..*)?$/)) {
+    logger.lifecycle("[Recipe Protector] No recipe post-processing for MC ${rpMinecraftVersion}.")
+    return
+}
+
+def rpVersionMatcher = rpMinecraftVersion =~ /^(\d+)\.(\d+)(?:\..*)?$/
+if (!rpVersionMatcher.matches()) {
+    logger.lifecycle("[Recipe Protector] No recipe post-processing for MC ${rpMinecraftVersion}.")
+    return
+}
+int rpMajor = rpVersionMatcher.group(1) as int
+int rpMinor = rpVersionMatcher.group(2) as int
+if (rpMajor < 26 || (rpMajor == 26 && rpMinor < 3)) {
+    logger.lifecycle("[Recipe Protector] No recipe post-processing for MC ${rpMinecraftVersion}.")
+    return
+}
+
+def rpProcessResources = tasks.findByName('processResources')
+def rpJar = tasks.findByName('jar')
+if (rpProcessResources == null || rpJar == null) {
+    logger.warn('[Recipe Protector] The workspace does not expose Java resource or jar tasks; skipping.')
+    return
+}
+
+def rpRecipeRoot = file("build/resources/main/data/${rpModId}/recipe")
+
+def rpTask = tasks.register('recipeProtector') {
+    group = 'recipe protector'
+    description = 'Adds loader load conditions to generated recipes that reference other mods.'
+    dependsOn rpProcessResources
+    notCompatibleWithConfigurationCache('Recipe Protector rewrites generated recipe resources in place.')
+    inputs.file(rpConfigFile)
+    inputs.file(file('.recipe_protector/postprocess.gradle'))
+    inputs.dir(rpRecipeRoot).optional()
+    outputs.dir(rpRecipeRoot)
+
+    doLast {
+        if (!rpRecipeRoot.isDirectory()) {
+            logger.lifecycle("[Recipe Protector] No recipe directory for ${rpModId}; nothing to post-process.")
+            return
+        }
+
+        def ignoredNamespaces = ['minecraft', 'c', 'forge', 'neoforge', 'fabric'] as Set
+        def locationPattern = ~/^#?([a-z0-9_.-]+):([a-z0-9_.\/-]+)$/
+
+        def collectExternalNamespaces
+        collectExternalNamespaces = { Object value, Set<String> found ->
+            if (value instanceof Map) {
+                value.each { Object key, Object child ->
+                    String keyText = key == null ? '' : key.toString()
+                    if (!(keyText in ['group', 'category', 'neoforge:conditions', 'fabric:load_conditions', 'conditions'])) {
+                        collectExternalNamespaces.call(child, found)
+                    }
+                }
+            } else if (value instanceof List) {
+                value.each { Object child ->
+                    collectExternalNamespaces.call(child, found)
+                }
+            } else if (value instanceof CharSequence) {
+                def matcher = locationPattern.matcher(value.toString())
+                if (matcher.matches()) {
+                    String namespace = matcher.group(1).toLowerCase(Locale.ROOT)
+                    if (!ignoredNamespaces.contains(namespace) && !namespace.equalsIgnoreCase(rpModId)) {
+                        found.add(namespace)
+                    }
+                }
+            }
+        }
+
+        def mergeNeoForgeConditions = { Map root, Set<String> mods ->
+            def conditions = root['neoforge:conditions']
+            if (conditions == null) {
+                conditions = []
+            }
+            if (!(conditions instanceof List)) {
+                logger.warn('[Recipe Protector] Existing neoforge:conditions is not an array; skipping recipe.')
+                return false
+            }
+
+            def present = new HashSet<String>()
+            conditions.each { Object condition ->
+                if (condition instanceof Map && condition.type != null
+                        && condition.type.toString() == 'neoforge:mod_loaded'
+                        && condition.modid != null) {
+                    present.add(condition.modid.toString())
+                }
+            }
+            mods.each { String modId ->
+                if (!present.contains(modId)) {
+                    conditions.add([type: 'neoforge:mod_loaded', modid: modId])
+                }
+            }
+            root['neoforge:conditions'] = conditions
+            return true
+        }
+
+        def mergeFabricConditions = { Map root, Set<String> mods ->
+            def conditions = root['fabric:load_conditions']
+            if (conditions == null) {
+                conditions = []
+            }
+            if (!(conditions instanceof List)) {
+                logger.warn('[Recipe Protector] Existing fabric:load_conditions is not an array; skipping recipe.')
+                return false
+            }
+
+            Map allModsCondition = null
+            conditions.each { Object condition ->
+                if (allModsCondition == null && condition instanceof Map
+                        && condition.condition != null
+                        && condition.condition.toString() == 'fabric:all_mods_loaded') {
+                    allModsCondition = condition
+                }
+            }
+            if (allModsCondition == null) {
+                allModsCondition = [condition: 'fabric:all_mods_loaded', values: []]
+                conditions.add(allModsCondition)
+            }
+            if (!(allModsCondition.values instanceof List)) {
+                logger.warn('[Recipe Protector] Existing fabric:all_mods_loaded values are not an array; skipping recipe.')
+                return false
+            }
+
+            mods.each { String modId ->
+                if (!allModsCondition.values.contains(modId)) {
+                    allModsCondition.values.add(modId)
+                }
+            }
+            root['fabric:load_conditions'] = conditions
+            return true
+        }
+
+        def mergeForgeConditions = { Map entry, Set<String> mods ->
+            def conditions = entry.conditions
+            if (conditions == null) {
+                conditions = []
+            }
+            if (!(conditions instanceof List)) {
+                logger.warn('[Recipe Protector] Existing forge conditional conditions are not an array; skipping recipe.')
+                return false
+            }
+
+            def present = new HashSet<String>()
+            conditions.each { Object condition ->
+                if (condition instanceof Map && condition.type != null
+                        && condition.type.toString() == 'forge:mod_loaded'
+                        && condition.modid != null) {
+                    present.add(condition.modid.toString())
+                }
+            }
+            mods.each { String modId ->
+                if (!present.contains(modId)) {
+                    conditions.add([type: 'forge:mod_loaded', modid: modId])
+                }
+            }
+            entry.conditions = conditions
+            return true
+        }
+
+        def recipeFiles = project.fileTree(rpRecipeRoot) { include '**/*.json' }.files.sort { it.absolutePath }
+        int changed = 0
+        int skipped = 0
+
+        recipeFiles.each { File recipeFile ->
+            try {
+                String original = recipeFile.getText('UTF-8')
+                def root = new JsonSlurper().parseText(original)
+                if (!(root instanceof Map)) {
+                    logger.warn("[Recipe Protector] Skipping ${recipeFile.name}: root value is not an object.")
+                    skipped++
+                    return
+                }
+
+                boolean forgeWrapper = rpFlavor == 'FORGE' && root.type != null
+                        && root.type.toString() == 'forge:conditional'
+                def external = new LinkedHashSet<String>()
+
+                if (forgeWrapper) {
+                    def entries = root.recipes
+                    if (!(entries instanceof List) || entries.size() != 1
+                            || !(entries[0] instanceof Map)
+                            || !(entries[0].recipe instanceof Map)) {
+                        logger.warn("[Recipe Protector] Skipping ${recipeFile.name}: unsupported forge:conditional shape.")
+                        skipped++
+                        return
+                    }
+                    collectExternalNamespaces.call(entries[0].recipe, external)
+                    if (external.isEmpty()) {
+                        return
+                    }
+                    if (!mergeForgeConditions.call(entries[0], external)) {
+                        skipped++
+                        return
+                    }
+                } else {
+                    collectExternalNamespaces.call(root, external)
+                    if (external.isEmpty()) {
+                        return
+                    }
+
+                    if (rpFlavor == 'FORGE') {
+                        root = [
+                                type: 'forge:conditional',
+                                recipes: [[
+                                                  conditions: external.collect { String modId ->
+                                                      [type: 'forge:mod_loaded', modid: modId]
+                                                  },
+                                                  recipe: root
+                                          ]]
+                        ]
+                    } else if (rpFlavor == 'NEOFORGE') {
+                        if (!mergeNeoForgeConditions.call(root, external)) {
+                            skipped++
+                            return
+                        }
+                    } else if (rpFlavor == 'FABRIC') {
+                        if (!mergeFabricConditions.call(root, external)) {
+                            skipped++
+                            return
+                        }
+                    }
+                }
+
+                String updated = JsonOutput.prettyPrint(JsonOutput.toJson(root)) + '\n'
+                if (!updated.equals(original)) {
+                    recipeFile.setText(updated, 'UTF-8')
+                    changed++
+                    logger.info("[Recipe Protector] Updated ${recipeFile.name}.")
+                }
+            } catch (Exception exception) {
+                skipped++
+                logger.warn("[Recipe Protector] Skipping ${recipeFile.name}: ${exception.message}")
+            }
+        }
+
+        logger.lifecycle("[Recipe Protector] Scanned ${recipeFiles.size()} recipe file(s); updated ${changed}; skipped ${skipped}.")
+    }
+}
+
+rpJar.dependsOn(rpTask)

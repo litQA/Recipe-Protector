@@ -1,0 +1,42 @@
+import groovy.json.JsonSlurper
+
+plugins {
+    id 'java'
+}
+
+group = 'com.litqa.recipeprotector'
+
+def pluginMetadata = new JsonSlurper().parseText(file('src/main/resources/plugin.json').getText('UTF-8'))
+version = pluginMetadata.info.version
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(25)
+    }
+}
+
+sourceSets {
+    apiStubs {
+        java.srcDir 'src/apiStubs/java'
+        resources.srcDirs = []
+    }
+}
+
+tasks.named('compileJava', JavaCompile) {
+    options.encoding = 'UTF-8'
+    dependsOn tasks.named('apiStubsClasses')
+    classpath += sourceSets.apiStubs.output
+}
+
+tasks.named('compileApiStubsJava', JavaCompile) {
+    options.encoding = 'UTF-8'
+}
+
+tasks.named('jar', Jar) {
+    archiveFileName = 'recipe_protector-2026.3.zip'
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+}
+
+tasks.named('build') {
+    dependsOn tasks.named('jar')
+}

@@ -1,0 +1,14 @@
+{
+  "id": "recipe_protector",
+  "supportedversions": [202600344621, 2026003],
+  "weight": 3001,
+  "javaplugin": "com.litqa.recipeprotector.RecipeProtectorPlugin",
+  "info": {
+    "name": "Recipe Protector",
+    "version": "1.0.0.3-beta",
+    "description": "Adds loader-specific mod-loaded conditions to generated recipes that reference elements from other mods.",
+    "author": "LitQA",
+    "credits": "Thanks to Moegirl Deepseek for assistance.",
+    "license": "CC BY-NC 4.0"
+  }
+}
